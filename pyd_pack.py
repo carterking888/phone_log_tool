@@ -490,8 +490,20 @@ def check():
             (ok if os.path.isfile(p) else errs).append(
                 "%s: %s" % (rel, "OK" if os.path.isfile(p) else "MISSING"))
 
+        # 判据是「Python.Runtime.dll 在不在」，不是 dll 个数：
+        # pythonnet 3.0.3+ 的 runtime 目录只剩 Python.Runtime.dll 一个文件
+        # （老版本才塞几十个 .NET 程序集），按数量卡会在新版环境上误报失败。
         rt = glob.glob(os.path.join(INTERNAL, "pythonnet", "runtime", "*.dll"))
-        (ok if len(rt) > 50 else errs).append("pythonnet runtime dll: %d" % len(rt))
+        core_rt = [p for p in rt
+                   if os.path.basename(p).lower() == "python.runtime.dll"]
+        if not core_rt:  # 不同版本可能换位置，兜底全包搜一次
+            core_rt = glob.glob(
+                os.path.join(INTERNAL, "**", "Python.Runtime.dll"), recursive=True)
+        (ok if core_rt else errs).append(
+            "pythonnet runtime: %s（runtime 目录 %d 个 dll）"
+            % ("OK" if core_rt else
+               "MISSING Python.Runtime.dll（目标机会报 Loader.Initialize 失败）",
+               len(rt)))
 
         cl = glob.glob(os.path.join(INTERNAL, "clr_loader", "ffi", "dlls",
                                     "*", "ClrLoader.dll"))
