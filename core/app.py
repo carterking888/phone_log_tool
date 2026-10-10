@@ -26,6 +26,10 @@ except ModuleNotFoundError:
     sys.exit(1)
 
 from core.api import Api, DISPLAY_VERSION  # noqa: E402
+from core.live_save import install_live_save  # noqa: E402
+
+# 实时保存（边抓边落盘）：以方法形式挂到 Api 类上，前端走 live_save_* 调用
+install_live_save(Api)
 
 # 窗口标题里的版本号与界面上显示的一致（源码运行 = 最近发布的 tag，
 # 打包态 = 构建时写进 core/api.py 的版本，见 core/api.py 的 DISPLAY_VERSION）。
@@ -462,6 +466,10 @@ def main():
             pass
         try:
             api.stop_logcat()
+        except Exception:
+            pass
+        try:
+            api.live_save_stop()   # 关窗时把实时保存的文件句柄收干净
         except Exception:
             pass
         if noise_filter and noise_filter.suppressed:

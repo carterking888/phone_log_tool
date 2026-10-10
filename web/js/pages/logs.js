@@ -9,6 +9,17 @@ window.logsComponent = function () {
       if (app && app.logs) app.logs.closeDd();
     });
   }
+  // 日志表格滚动：往上翻 = 停止跟随并定格画面；滚回最底部 = 恢复实时输出。
+  // 捕获阶段监听 document，表格何时渲染出来都能接上（它在 v-show 里）。
+  if (typeof document !== "undefined" && !window.__logsScrollBound) {
+    window.__logsScrollBound = true;
+    document.addEventListener("scroll", function (ev) {
+      var el = ev.target;
+      if (!el || el.id !== "logTableWrap") return;
+      var app = window.AdbApp;
+      if (app && app.logs) app.logs.onViewScroll(el);
+    }, true);
+  }
   return {
     running: false,
     paused: false,
@@ -25,7 +36,9 @@ window.logsComponent = function () {
     maxLines: 50000,   // 前端缓冲：后端有 10 万，洪流下（iOS 全量 ≈900 条/秒）8000 只够 9 秒
     displayLimit: 600,
 
-    frozenRows: null,  // 取消自动滚动时的阅读快照（映射行副本，保证正在看的日志不消失）
+    frozenRows: null,   // 视图已冻结的标记（界面提示用）
+    freezeId: 0,        // 冻结锚点：未跟随时视图末尾停在这条日志上，新日志只入缓冲不顶画面
+    _progScroll: false, // 程序自己滚到底的标记，避免被当成用户滚动
 
     levels: [],          // 多选级别（命中任一）
     pids: [],            // 多选 PID
@@ -56,6 +69,8 @@ window.logsComponent = function () {
     save: { scope: "filtered", format: "txt", path: "", withTs: true, withIds: true, zip: false },
     saving: false,
     loadError: "",
+    // 实时保存：捕获过程中边抓边追加落盘（scope 决定落全部还是只落过滤结果）
+    live: { active: false, path: "", scope: "filtered", lastId: 0, count: 0 },
 
     // ---------------------------------------------------------- 派生数据
     get filtered() {
@@ -108,12 +123,19 @@ window.logsComponent = function () {
       return out;
     },
     get displayed() {
-      // 冻结阅读：取消自动滚动后展示快照副本，新日志继续入缓冲但表格内容不再变化
-      if (this.frozenRows) return this.frozenRows;
       var f = this.filtered;
-      var start = f.length > this.displayLimit ? f.length - this.displayLimit : 0;
+      // 冻结阅读：未跟随时以锚点作为视图末尾，新日志继续入缓冲但画面不动；
+      // 锚点之前的历史仍可向上翻（窗口 displayLimit 条）
+      var end = f.length;
+      if (!this.autoscroll && this.freezeId) {
+        end = 0;
+        for (var j = f.length - 1; j >= 0; j--) {
+          if (f[j].id <= this.freezeId) { end = j + 1; break; }
+        }
+      }
+      var start = end > this.displayLimit ? end - this.displayLimit : 0;
       var out = [];
-      for (var i = start; i < f.length; i++) {
+      for (var i = start; i < end; i++) {
         var l = f[i];
         out.push({
           id: l.id,
@@ -217,8 +239,10 @@ window.logsComponent = function () {
       });
     },
     get stateText() {
-      if (!this.running) return "未连接";
-      return this.paused ? "暂停中" : "实时捕获中";
+      if (!this.running) return this.live.active ? "未连接 · 实时保存未收尾" : "未连接";
+      var s = this.paused ? "暂停中" : "实时捕获中";
+      if (this.live.active) s += " · 实时保存中(" + Util.fmtNum(this.live.count) + ")";
+      return s;
     },
     get stateCls() {
       if (!this.running) return "bad";
@@ -348,9 +372,10 @@ window.logsComponent = function () {
           self.paused = false;
           self.cursor = 0;
           self.lines = [];
-          self.frozenRows = null;
+          self.unfreezeView();
           self.cdpErrorShown = "";
           self.cdpRunning = false;
+          self.live.lastId = 0;   // 新会话日志 id 从头开始，锚点要跟着归零
           // iOS 记录取流方式（syslog 直连 / oslog+tunnel），状态区会显示
           self.iosMode = (r && r.mode) || "";
           self.startPidWatch(app);
@@ -366,6 +391,7 @@ window.logsComponent = function () {
       var self = this;
       this.running = false;
       this.stopPidWatch();
+      this.stopLiveSave(app);   // 停止捕获即给实时保存收尾（文件立刻可用）
       return Util.call("stop_logcat").catch(function () {});
     },
     restart: function (app) {
@@ -389,8 +415,9 @@ window.logsComponent = function () {
       var self = this;
       this.lines = [];
       this.cursor = 0;
-      this.frozenRows = null;
+      this.unfreezeView();
       this.selected = null;
+      this.live.lastId = 0;
       return Util.call("clear_logcat").catch(function () {});
     },
 
@@ -431,6 +458,7 @@ window.logsComponent = function () {
             app.toast("日志流已结束（设备可能已断开）", "warn");
           }
           if (self.autoscroll) self.scrollToBottom();
+          if (got && self.live.active) self.liveFlush(app);
           return got;
         })
         .catch(function (e) {
@@ -439,19 +467,46 @@ window.logsComponent = function () {
         });
     },
     scrollToBottom: function () {
+      var self = this;
       window.PetiteVue.nextTick(function () {
         var el = document.getElementById("logTableWrap");
-        if (el) el.scrollTop = el.scrollHeight;
+        if (!el) return;
+        self._progScroll = true;         // 本次滚动是程序发起的，别触发"用户在翻看"
+        el.scrollTop = el.scrollHeight;
+        window.setTimeout(function () { self._progScroll = false; }, 80);
       });
     },
-    /* 自动滚动开关：取消 = 冻结当前表格内容安心阅读（新日志照常入缓冲）；
-       重新勾选 = 丢弃快照恢复跟随并跳到底部。 */
+    freezeView: function () {
+      var f = this.filtered;
+      this.freezeId = f.length ? f[f.length - 1].id : 0;
+      this.frozenRows = true;
+    },
+    unfreezeView: function () {
+      this.freezeId = 0;
+      this.frozenRows = null;
+    },
+    /* 自动滚动开关：取消 = 定格当前画面安心阅读（新日志照常入缓冲）；
+       重新勾选 = 恢复跟随并跳到底部。 */
     onAutoscrollChange: function () {
       if (this.autoscroll) {
-        this.frozenRows = null;
+        this.unfreezeView();
         this.scrollToBottom();
       } else {
-        this.frozenRows = this.displayed.slice(); // displayed 内部已是新建的映射行数组
+        this.freezeView();
+      }
+    },
+    /* 表格滚动：离开底部就定格，滚回底部就继续输出 */
+    onViewScroll: function (el) {
+      if (this._progScroll) return;
+      var bottom = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 24;
+      if (bottom) {
+        if (!this.autoscroll) {
+          this.autoscroll = true;
+          this.unfreezeView();
+        }
+      } else if (this.autoscroll) {
+        this.autoscroll = false;
+        this.freezeView();
       }
     },
 
@@ -635,7 +690,7 @@ window.logsComponent = function () {
       this.pkg = { package: "", label: "", pid: 0 };
       this.selected = null;
       this.detailOpen = false;
-      this.frozenRows = null;
+      this.unfreezeView();
       this.dd = { level: false, pid: false, tag: false };
     },
 
@@ -695,11 +750,82 @@ window.logsComponent = function () {
         })
         .catch(function () {});
     },
+    /* 实时保存：抓取过程中点保存 = 先落当前（过滤后的）快照，之后每批新日志继续追加。
+       停止捕获 / 关闭窗口时自动收尾。zip 选项只对一次性导出有效。 */
+    startLiveSave: function (app) {
+      var self = this;
+      var s = this.save;
+      return Util.call("live_save_start", s.path, s.format, s.withTs, s.withIds)
+        .then(function (r) {
+          if (!r || !r.ok) {
+            app.toast("实时保存启动失败：" + ((r && r.error) || "未知错误"), "bad");
+            return;
+          }
+          self.live = { active: true, path: r.path, scope: s.scope, lastId: 0, count: 0 };
+          self.saveModal = false;
+          return self.liveFlush(app).then(function () {
+            app.toast("已开启实时保存（" +
+              (s.scope === "filtered" ? "当前过滤结果" : "全部日志") +
+              "）-> " + r.path + "，停止捕获时自动收尾", "ok");
+          });
+        })
+        .catch(function (e) {
+          app.toast("实时保存启动异常：" + e.message, "bad");
+        });
+    },
+    liveFlush: function (app) {
+      var self = this;
+      if (!this.live.active) return Promise.resolve();
+      var src = this.live.scope === "filtered" ? this.filtered : this.lines;
+      var add = [];
+      for (var i = src.length - 1; i >= 0; i--) {
+        if (src[i].id <= this.live.lastId) break;
+        add.push(src[i]);
+      }
+      if (!add.length) return Promise.resolve();
+      add.reverse();
+      this.live.lastId = add[add.length - 1].id;
+      var plain = add.map(function (l) {
+        return { time: l.time, level: l.level, pid: l.pid, tid: l.tid, tag: l.tag, msg: l.msg };
+      });
+      return Util.call("live_save_append", plain)
+        .then(function (r) {
+          if (r && r.ok) {
+            self.live.count = r.total;
+          } else {
+            self.live.active = false;
+            app.toast("实时保存中断：" + ((r && r.error) || "写入失败"), "bad");
+          }
+        })
+        .catch(function (e) {
+          self.live.active = false;
+          app.toast("实时保存中断：" + e.message, "bad");
+        });
+    },
+    stopLiveSave: function (app, quiet) {
+      var self = this;
+      if (!this.live.active) return Promise.resolve();
+      this.live.active = false;
+      return Util.call("live_save_stop", false)
+        .then(function (r) {
+          if (!quiet && r && r.ok) {
+            app.toast("实时保存结束，共 " + Util.fmtNum(r.total) + " 条 -> " + r.path, "ok");
+          }
+        })
+        .catch(function () {});
+    },
     doSave: function (app) {
       var self = this;
       if (!this.save.path) {
         app.toast("请选择保存位置", "warn");
         return;
+      }
+      // 正在捕获 -> 走实时保存（zip 需要收尾后才能压，所以勾了 zip 仍按一次性导出）
+      if (this.running && !this.save.zip) {
+        this.saving = true;
+        return this.startLiveSave(app).then(function () {
+          self.saving = false;
+        });
       }
       var data = this.save.scope === "filtered" ? this.filtered : this.lines;
       var plain = data.map(function (l) {
